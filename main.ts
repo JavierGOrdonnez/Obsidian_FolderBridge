@@ -33,7 +33,7 @@ const path: typeof import('path') = loadOptionalNodeModule<typeof import('path')
 
 /** Vault properties not in the public API but stable across Obsidian versions. */
 type VaultInternal = {
-	onChange(event: string, path: string, prev: null, stat: { type: string; ctime: number; mtime: number; size: number } | null): Promise<void>;
+	onChange(event: string, path: string, prev: string | null, stat: { type: string; ctime: number; mtime: number; size: number } | null): Promise<void>;
 	adapter: DataAdapter;
 	getResourcePath?(file: TFile): string;
 	create?(path: string, data: string, options?: unknown): Promise<TFile | null>;
@@ -1875,13 +1875,29 @@ export default class FolderBridgePlugin extends Plugin {
 			// onRename: fired after a remote mount path is renamed or moved.
 			//
 			// Remote mounts (WebDAV / S3 / SFTP) have no watcher, so Obsidian would keep
-			// the old path in its tree: the tree stays stale and the next rename/edit of
-			// the file targets a path that no longer exists on the server.
+			// the old path in its tree: the tree stays stale, open editors and the link
+			// updater keep the old file object, and the next edit re-creates the file
+			// under the old name on the server (duplicate notes).
+			//
+			// For an indexed file, report a real rename: Obsidian keeps the same TFile,
+			// so editors rebind and internal links follow the new name. Removing and
+			// re-adding the file instead would dispose the object the editor still
+			// holds, which is exactly how the duplicate-note symptom is produced.
 			async (normalizedPath: string, newNormalizedPath: string) => {
 				if (!this.shouldNotifyVault(normalizedPath) && !this.shouldNotifyVault(newNormalizedPath)) return;
 				const vault = this.app.vault as typeof this.app.vault & VaultInternal;
 				if (typeof vault.onChange !== 'function') return;
 				const existing = this.app.vault.getAbstractFileByPath(normalizedPath);
+				const parentPath = newNormalizedPath.slice(0, newNormalizedPath.lastIndexOf('/'));
+				const parent = this.app.vault.getAbstractFileByPath(parentPath);
+				if (existing instanceof TFile && parent instanceof TFolder
+					&& !this.app.vault.getAbstractFileByPath(newNormalizedPath)) {
+					await vault.onChange('renamed', newNormalizedPath, normalizedPath, null);
+					return;
+				}
+				// Folder renames and unexpected states keep the remove + re-add pair:
+				// the tree ends up correct, matching the folder limitation noted in
+				// upstream PR #89 for local mounts.
 				if (existing) {
 					await vault.onChange(existing instanceof TFolder ? 'folder-removed' : 'file-removed', normalizedPath, null, null);
 				}
